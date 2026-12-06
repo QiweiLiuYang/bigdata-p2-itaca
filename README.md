@@ -13,6 +13,7 @@ Tecnologías usadas:
 - Spark
 - Airflow
 - Power BI
+- MinIO
 
 ```mermaid
 graph LR
@@ -56,10 +57,11 @@ Estas son las carpetas del repositorio:
 | Carpeta | Contenido |
 | --- | --- |
 | dashboard | Sin contenido |
-| etl | Sin COntenido |
+| etl | Sin contenido |
 | ingesta | Script de ingesta |
 | data/raw | Resultados de la ingesta |
 | docs/img | Carpeta donde se guarda las imágenes del markdown |
+| datalake/ | Scripts del datalake |
 
 ## Entorno
 
@@ -121,6 +123,25 @@ GRANT SELECT ON TABLE
 TO lectura_bigdata;
 ```
 
+## Como subir los datos al Data Lake
+
+Con el contenedor de MinIO levantado (`docker compose up -d minio`), creamos el bucket la primera vez:
+
+```bash
+docker exec -it bigdata-minio-p2 sh -c 'mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" && mc mb local/datalake'
+```
+
+Y ejecutamos desde la raíz del proyecto en este orden:
+
+```bash
+python datalake/subir_raw.py        # sube los 4 JSON de data/raw a raw/itaca particionados por anyo
+python datalake/generar_trusted.py  # convierte la última versión de raw/itaca a Parquet en trusted/itaca
+```
+
+Si un fichero ya existe en `raw` no se sobrescribe. Para comprobar el resultado:
+- Consola web de MinIO (Silo) en `http://localhost:9005`
+- Árbol del bucket con `docker exec -it bigdata-minio-p2 mc tree local/datalake`
+
 ## Bitácora de prácticas
 
 > Cumplimentar al finalizar la práctica
@@ -157,10 +178,51 @@ TO lectura_bigdata;
 
 ### Bloque 3 - Data Lake
 
-- Objetivo: [ ]
-- Pasos realizados: [ ]
-- Problemas encontrados y solución: [ ]
-- Resultado: [ ]
+- Objetivo: Desplegar un **MinIO (Silo)** propio para el proyecto y organizar los datos de ITACA (extraídos de PostgreSQL) en las zonas **raw** (JSON) y **trusted** (Parquet) particionados por `anyo`.
+- Pasos realizados:
+  1. Añadir el servicio `minio` (`pgsty/silo:latest`) al `docker-compose.yml` en los puertos `9004`/`9005` con volumen `minio-p2-data` y levantar el contenedor
+  2. Configurar el alias de `mc` dentro del contenedor y crear el bucket `datalake`
+  3. Añadir `MINIO_PASSWORD` al `.env` y `.env.example`, instalar `boto3` y `pyarrow` y comprobar la conexión con `datalake/verificar_conexion.py`
+  4. Crear `datalake/subir_raw.py` para leer los 4 JSON planos (`data/raw/<tabla>_<fecha>.json`), repartirlos por `anyo` y subirlos a `raw/itaca` sin sobrescribir si ya existen
+  5. Crear `datalake/generar_trusted.py` para leer el último JSON de cada partición en `raw/itaca`, convertirlo a Parquet (Snappy) en memoria y subirlo a `trusted/itaca`
+  6. Verificar la estructura y tamaños con `mc tree`, `mc du` y la consola web
+- Problemas encontrados y solución: Sin incidencias
+- Resultado: Bucket `datalake` desplegado en `bigdata-minio-p2` con 20 objetos en `raw/itaca` y 20 en `trusted/itaca` (4 tablas x 5 años) pasando de **27,6 MB** a **0,6 MB** (**97,7%** menos).
+
+Consola web de MinIO y bucket `datalake`:
+![Web MinIO](docs/imagenes_bloque3/web_minio.png)
+![Consola web](docs/imagenes_bloque3/consola_web.png)
+
+#### Árbol de zonas y particiones
+1. Estructura completa en MinIO (`mc tree local/datalake`)
+![Árbol del bucket](docs/imagenes_bloque3/mc_tree.png)
+
+2. Primera y segunda ejecución de `subir_raw.py` (en la segunda no sobrescribe ningún objeto en `raw`)
+![Primera ejecución subir_raw](docs/imagenes_bloque3/primera_subir_raw.png)
+![Segunda ejecución subir_raw](docs/imagenes_bloque3/segunda_subir_raw.png)
+
+#### Particionado (`anyo` vs `fecha`)
+- Se particiona por **`anyo`** (`anyo=2021` a `anyo=2025`) porque los análisis académicos de ITACA filtran por curso escolar. Se descarta particionar por fecha de ingesta para evitar mezclar todos los años o generar particiones desiguales.
+- La fecha de ingesta (`2026-10-31`) se conserva en el nombre del JSON en `raw` (`<tabla>_2026-10-31.json`) para que futuras extracciones de PostgreSQL convivan sin pisar las anteriores.
+
+#### Comparativa raw (JSON) vs trusted (Parquet)
+
+Solo se convierte el formato a Parquet Snappy; la limpieza y el tipado definitivo quedan para Spark en el Bloque 4.
+
+| Tabla | Registros | raw (JSON) | trusted (Parquet) | Reducción |
+| --- | --- | --- | --- | --- |
+| alumnos | 7.193 | 3.012 KB | 169 KB | 94,4% |
+| calificaciones | 106.814 | 24.780 KB | 391 KB | 98,4% |
+| contenidos | 1.688 | 342 KB | 62 KB | 81,8% |
+| cursos | 413 | 84 KB | 36 KB | 57,1% |
+| **Total** | **116.108** | **27,6 MB** | **0,6 MB** | **97,7%** |
+
+- **calificaciones** es la que más reduce (98,4%) porque tiene muchas filas y columnas con valores muy repetidos (`anyo`, `evaluacion`, `curso`, `tipo_nota`).
+- **cursos** es la que menos reduce (57,1%) porque tiene pocas filas (413) con textos distintos y los metadatos fijos del formato Parquet pesan proporcionalmente más.
+
+![Ejecución generar_trusted](docs/imagenes_bloque3/ejecutar_generar_trusted.png)
+![Detalle tamaños raw](docs/imagenes_bloque3/detalle_raw.png)
+![Detalle tamaños trusted](docs/imagenes_bloque3/detalle_trusted.png)
 
 ### Bloque 4 - Procesamiento con Spark
 
@@ -228,12 +290,15 @@ Las 2–3 decisiones de diseño más importantes, con la alternativa descartada.
 | Decisión | Alternativa descartada | Motivo |
 | --- | --- | --- |
 | Cambiar SELECT * por SELECT columnas específicas | SELECT * | Con SELECT * obtenía todas las columnas, con SELECT columna obtenía las que me interesaban, que son las del enunciado |
+| Contenedor MinIO propio para P2 en puertos `9004`/`9005` (`bigdata-minio-p2`) | Compartir el contenedor de P1 o P4 | Mantener cada repositorio aislado y poder levantar los proyectos a la vez sin choques de puertos |
+| Particionar `raw` y `trusted` por `anyo` | Particionar por fecha de ingesta o no particionar | Las consultas de ITACA filtran por curso escolar y permiten a Spark leer solo los años necesarios |
+| Buscar ficheros `data/raw/<tabla>_*.json` en `subir_raw.py` | Subir todo el contenido de `data/raw/` | Se adapta al formato plano de `ingesta_itaca_bd.py` e ignora ficheros sueltos de prueba (como CSV) |
 
 ### Incidencias resueltas
 
 | Problema | Causa | Solución |
 | --- | --- | --- |
-| No conectaba la base de datos | Estaba usando credenciales de un usuario que no existe, cree el usuario con permisos de solo lectura | Crear el usuario, se detalla en  [Crear usuario de solo lectura en Postgres](#crear-usuario-de-solo-lectura-en-postgres)|
+| No conectaba la base de datos | Estaba usando credenciales de un usuario que no existe, cree el usuario con permisos de solo lectura | Crear el usuario, se detalla en  [Crear usuario de solo lectura en Postgres](#crear-usuario-de-solo-lectura-en-postgres) |
 
 ## Resultado final
 
